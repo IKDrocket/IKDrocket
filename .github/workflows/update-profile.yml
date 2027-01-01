@@ -1,0 +1,28 @@
+name: Update profile
+
+on:
+  schedule:
+    - cron: '23 20 * * 0' # 毎週月曜 5:23 (日本時間)
+  workflow_dispatch:
+  push: # スクリプトを編集したら、そのブランチの画像も作り直す
+    paths:
+      - scripts/**
+      - .github/workflows/update-profile.yml
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: node scripts/generate.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Commit
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add assets
+          git diff --cached --quiet || (git commit -m 'Update profile images' && git push)
