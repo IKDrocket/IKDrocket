@@ -95,12 +95,14 @@ export async function checkAccess() {
   if (!token) return 'ACCESS_TOKEN なし';
   try {
     const user = await gql(
-      'query($login:String!){user(login:$login){repositories(first:1,privacy:PRIVATE,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name}}}}',
+      'query($login:String!){user(login:$login){repositories(first:10,privacy:PRIVATE,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name}}}}',
       { login: LOGIN }, token,
     );
-    const repo = user.repositories.nodes[0];
-    if (!repo) return '非公開リポジトリは見えません';
-    return (await rest(`repos/${LOGIN}/${repo.name}/git/trees/HEAD`, token)) ? '非公開リポジトリの中身を読めます' : '非公開リポジトリは見えますが、中身は読めません';
+    const repos = user.repositories.nodes;
+    if (!repos.length) return '非公開リポジトリは見えません';
+    // 空のリポジトリもあるので、どれか1つでも読めれば使えると判断する
+    const trees = await Promise.all(repos.map((r) => rest(`repos/${LOGIN}/${r.name}/git/trees/HEAD`, token).catch(() => null)));
+    return trees.some(Boolean) ? '非公開リポジトリの中身を読めます' : '非公開リポジトリは見えますが、中身は読めません';
   } catch (e) {
     return `確認できません (${e.message})`;
   }
