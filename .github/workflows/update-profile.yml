@@ -20,6 +20,7 @@ jobs:
       - run: node scripts/generate.mjs
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }} # 非公開リポジトリを集計に含めるときに使う
       - name: Commit
         run: |
           git config user.name 'github-actions[bot]'

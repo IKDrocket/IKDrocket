@@ -15,6 +15,12 @@ const about = (years) => [
   ['TINKERING', 'dotfiles'],
   ['SINCE', `${years} years on GitHub`],
 ];
+// 非公開リポジトリを集計に含めるか。true にするには ACCESS_TOKEN が必要。
+// 公開されるのは合計の数字と技術の名前だけで、リポジトリ名や中身は画像にもログにも出さない。
+export const PRIVATE = {
+  stats: false, // 言語、コミット数、プルリクエスト数、活動
+  stack: false, // 技術スタック
+};
 // --------------------------------------------------------------
 
 const THEMES = {
@@ -31,58 +37,84 @@ const SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI','Hiragino Sans','Noto 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const num = (n) => n.toLocaleString('en-US');
 
-async function gql(query, variables) {
+function tokenFor(includePrivate) {
+  if (!includePrivate) return process.env.GITHUB_TOKEN;
+  if (!process.env.ACCESS_TOKEN) throw new Error('非公開リポジトリの集計には ACCESS_TOKEN が必要です');
+  return process.env.ACCESS_TOKEN;
+}
+
+// Actions のログは公開されるので、エラーには応答の中身やパスを含めない
+async function gql(query, variables, token) {
   const res = await fetch('https://api.github.com/graphql', {
     method: 'POST',
-    headers: { Authorization: `bearer ${process.env.GITHUB_TOKEN}`, 'Content-Type': 'application/json', 'User-Agent': 'profile-readme' },
+    headers: { Authorization: `bearer ${token}`, 'Content-Type': 'application/json', 'User-Agent': 'profile-readme' },
     body: JSON.stringify({ query, variables }),
   });
-  if (!res.ok) throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   const json = await res.json();
-  if (json.errors) throw new Error(`GitHub API: ${JSON.stringify(json.errors)}`);
+  if (json.errors) throw new Error(`GitHub API: ${json.errors.map((e) => e.type || 'error').join(', ')}`);
   if (!json.data?.user) throw new Error(`user ${LOGIN} not found`);
   return json.data.user;
 }
 
-async function rest(path) {
+async function rest(path, token) {
   const res = await fetch(`https://api.github.com/${path}`, {
-    headers: { Authorization: `bearer ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'User-Agent': 'profile-readme' },
+    headers: { Authorization: `bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'profile-readme' },
   });
   if (res.status === 404 || res.status === 409) return null; // 消えたファイルや空のリポジトリ
-  if (!res.ok) throw new Error(`GitHub API ${res.status}: ${path}`);
+  if (!res.ok) throw new Error(`GitHub API ${res.status}`);
   return res.json();
 }
 
-// 自分の公開リポジトリ（フォークを除く）で使っている技術を集計する
+// 自分のリポジトリ（フォークを除く）で使っている技術を集計する
 export async function collectStack() {
+  const token = tokenFor(PRIVATE.stack);
   const user = await gql(
-    `query($login:String!){user(login:$login){repositories(first:100,privacy:PUBLIC,isFork:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name}}}}`,
-    { login: LOGIN },
+    `query($login:String!){user(login:$login){repositories(first:100,${PRIVATE.stack ? '' : 'privacy:PUBLIC,'}isFork:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name isPrivate}}}}`,
+    { login: LOGIN }, token,
   );
-  const repos = user.repositories.nodes.map((r) => r.name).filter((n) => n.toLowerCase() !== LOGIN.toLowerCase());
-  const perRepo = await Promise.all(repos.map(async (name) => {
-    const tree = await rest(`repos/${LOGIN}/${name}/git/trees/HEAD?recursive=1`);
+  const repos = user.repositories.nodes.filter((r) => r.name.toLowerCase() !== LOGIN.toLowerCase());
+  const perRepo = await Promise.all(repos.map(async ({ name, isPrivate }) => {
+    const tree = await rest(`repos/${LOGIN}/${name}/git/trees/HEAD?recursive=1`, token);
     const paths = (tree?.tree ?? []).filter((e) => e.type === 'blob').map((e) => e.path);
     const files = {};
     for (const path of manifests(paths).slice(0, 20)) {
-      const f = await rest(`repos/${LOGIN}/${name}/contents/${path.split('/').map(encodeURIComponent).join('/')}`);
+      const f = await rest(`repos/${LOGIN}/${name}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, token);
       if (f?.content) files[path] = Buffer.from(f.content, 'base64').toString('utf8');
     }
     const found = detect(paths, files);
-    console.log(`${name}: ${found.join(', ') || '-'}`);
+    if (!isPrivate) console.log(`${name}: ${found.join(', ') || '-'}`);
     return found;
   }));
   return rank(perRepo);
 }
 
-// 公開リポジトリの情報だけを集計する
+// ACCESS_TOKEN で非公開リポジトリを読めるかだけを、名前や件数を出さずに確認する
+export async function checkAccess() {
+  const token = process.env.ACCESS_TOKEN;
+  if (!token) return 'ACCESS_TOKEN なし';
+  try {
+    const user = await gql(
+      'query($login:String!){user(login:$login){repositories(first:1,privacy:PRIVATE,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name}}}}',
+      { login: LOGIN }, token,
+    );
+    const repo = user.repositories.nodes[0];
+    if (!repo) return '非公開リポジトリは見えません';
+    return (await rest(`repos/${LOGIN}/${repo.name}/git/trees/HEAD`, token)) ? '非公開リポジトリの中身を読めます' : '非公開リポジトリは見えますが、中身は読めません';
+  } catch (e) {
+    return `確認できません (${e.message})`;
+  }
+}
+
+// 言語、コミット数、活動などの数字を集計する
 export async function collect(now = new Date()) {
+  const token = tokenFor(PRIVATE.stats);
   const firstMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
   const user = await gql(
     `query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){createdAt
       pullRequests{totalCount}
       contributionsCollection(from:$from,to:$to){contributionCalendar{weeks{contributionDays{date contributionCount}}}}}}`,
-    { login: LOGIN, from: firstMonth.toISOString(), to: now.toISOString() },
+    { login: LOGIN, from: firstMonth.toISOString(), to: now.toISOString() }, token,
   );
 
   const days = user.contributionsCollection.contributionCalendar.weeks.flatMap((w) => w.contributionDays);
@@ -114,12 +146,12 @@ export async function collect(now = new Date()) {
         contributionCalendar{totalContributions}
         commitContributionsByRepository(maxRepositories:100){contributions{totalCount}
           repository{name isPrivate owner{login} primaryLanguage{name color}}}}}}`,
-      { login: LOGIN, from: from.toISOString(), to: to.toISOString() },
+      { login: LOGIN, from: from.toISOString(), to: to.toISOString() }, token,
     );
     altitude += u.contributionsCollection.contributionCalendar.totalContributions;
     for (const { contributions, repository: r } of u.contributionsCollection.commitContributionsByRepository) {
       const isProfile = `${r.owner.login}/${r.name}`.toLowerCase() === `${LOGIN}/${LOGIN}`.toLowerCase();
-      if (r.isPrivate || isProfile) continue;
+      if ((r.isPrivate && !PRIVATE.stats) || isProfile) continue;
       commits += contributions.totalCount;
       if (!r.primaryLanguage) continue;
       const l = langs.get(r.primaryLanguage.name) || { name: r.primaryLanguage.name, color: r.primaryLanguage.color || '#8b949e', count: 0 };
@@ -202,7 +234,7 @@ function stackCard(t, d) {
   }).join('');
   const rows = Math.max(1, Math.ceil(d.stack.length / cols));
   return card(t, 808, 62 + rows * (h + 10), `技術スタック: ${d.stack.map((s) => s.name).join(', ')}`, '技術スタック',
-    `<text x="788" y="34" text-anchor="end" font-family="${SANS}" font-size="14" fill="${t.sub}">公開リポジトリから自動検出</text>${chips}`);
+    `<text x="788" y="34" text-anchor="end" font-family="${SANS}" font-size="14" fill="${t.sub}">${PRIVATE.stack ? '' : '公開'}リポジトリから自動検出</text>${chips}`);
 }
 
 // 1コントリビューション = 1km として、どこまで飛んだかを示す
@@ -265,4 +297,7 @@ export async function write(d, dir = 'assets') {
       await writeFile(`${dir}/${file}-${name}.svg`, fn(t, d));
 }
 
-if (process.argv[1]?.endsWith('generate.mjs')) await write({ ...(await collect()), stack: await collectStack() });
+if (process.argv[1]?.endsWith('generate.mjs')) {
+  console.log(`ACCESS_TOKEN: ${await checkAccess()}`);
+  await write({ ...(await collect()), stack: await collectStack() });
+}
