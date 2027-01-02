@@ -1,6 +1,9 @@
 // プロフィール画像を assets/ に生成する。依存パッケージなし。
 // 使い方: GITHUB_TOKEN=... node scripts/generate.mjs
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { detect, manifests, rank } from './stack.mjs';
+
+const ICONS = JSON.parse(await readFile(new URL('./icons.json', import.meta.url), 'utf8'));
 
 const LOGIN = process.env.PROFILE_LOGIN || 'IKDrocket';
 
@@ -39,6 +42,37 @@ async function gql(query, variables) {
   if (json.errors) throw new Error(`GitHub API: ${JSON.stringify(json.errors)}`);
   if (!json.data?.user) throw new Error(`user ${LOGIN} not found`);
   return json.data.user;
+}
+
+async function rest(path) {
+  const res = await fetch(`https://api.github.com/${path}`, {
+    headers: { Authorization: `bearer ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'User-Agent': 'profile-readme' },
+  });
+  if (res.status === 404 || res.status === 409) return null; // 消えたファイルや空のリポジトリ
+  if (!res.ok) throw new Error(`GitHub API ${res.status}: ${path}`);
+  return res.json();
+}
+
+// 自分の公開リポジトリ（フォークを除く）で使っている技術を集計する
+export async function collectStack() {
+  const user = await gql(
+    `query($login:String!){user(login:$login){repositories(first:100,privacy:PUBLIC,isFork:false,ownerAffiliations:OWNER,orderBy:{field:PUSHED_AT,direction:DESC}){nodes{name}}}}`,
+    { login: LOGIN },
+  );
+  const repos = user.repositories.nodes.map((r) => r.name).filter((n) => n.toLowerCase() !== LOGIN.toLowerCase());
+  const perRepo = await Promise.all(repos.map(async (name) => {
+    const tree = await rest(`repos/${LOGIN}/${name}/git/trees/HEAD?recursive=1`);
+    const paths = (tree?.tree ?? []).filter((e) => e.type === 'blob').map((e) => e.path);
+    const files = {};
+    for (const path of manifests(paths).slice(0, 20)) {
+      const f = await rest(`repos/${LOGIN}/${name}/contents/${path.split('/').map(encodeURIComponent).join('/')}`);
+      if (f?.content) files[path] = Buffer.from(f.content, 'base64').toString('utf8');
+    }
+    const found = detect(paths, files);
+    console.log(`${name}: ${found.join(', ') || '-'}`);
+    return found;
+  }));
+  return rank(perRepo);
 }
 
 // 公開リポジトリの情報だけを集計する
@@ -150,6 +184,27 @@ function statsCard(t, d) {
     `<path d="M20 122H380" stroke="${t.line}"/>${stat(147, 'コミット', d.commits)}${stat(172, 'プルリクエスト', d.prs)}`);
 }
 
+// 背景に埋もれる色のロゴは文字色で描く
+function visible(hex, t) {
+  const lum = (h) => { const [r, g, b] = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const [a, b] = [lum(hex), lum(t.card)].sort((x, y) => y - x);
+  return (a + 0.05) / (b + 0.05) >= 2 ? hex : t.text;
+}
+
+function stackCard(t, d) {
+  const cols = 4, w = 183, gap = 12, h = 42;
+  const chips = d.stack.map((s, i) => {
+    const x = 20 + (i % cols) * (w + gap), y = 52 + Math.floor(i / cols) * (h + 10), icon = ICONS[s.icon];
+    const logo = icon
+      ? `<path transform="translate(12 11) scale(.8333)" fill="${visible(icon.hex, t)}" d="${icon.path}"/>`
+      : `<circle cx="22" cy="21" r="6" fill="${t.bar}"/>`;
+    return `<g transform="translate(${x} ${y})"><rect width="${w}" height="${h}" rx="8" fill="none" stroke="${t.line}"/>${logo}<text x="42" y="26" font-family="${SANS}" font-size="15" fill="${t.text}">${esc(s.name)}</text></g>`;
+  }).join('');
+  const rows = Math.max(1, Math.ceil(d.stack.length / cols));
+  return card(t, 808, 62 + rows * (h + 10), `技術スタック: ${d.stack.map((s) => s.name).join(', ')}`, '技術スタック',
+    `<text x="788" y="34" text-anchor="end" font-family="${SANS}" font-size="14" fill="${t.sub}">公開リポジトリから自動検出</text>${chips}`);
+}
+
 // 1コントリビューション = 1km として、どこまで飛んだかを示す
 const STOPS = [['地上', 0], ['宇宙の入口', 100], ['宇宙ステーション', 400], ['静止軌道', 35786], ['月', 384400]];
 
@@ -206,8 +261,8 @@ function activityCard(t, d) {
 export async function write(d, dir = 'assets') {
   await mkdir(dir, { recursive: true });
   for (const [name, t] of Object.entries(THEMES))
-    for (const [file, fn] of Object.entries({ header, about: aboutCard, stats: statsCard, altitude: altitudeCard, records: recordsCard, weekday: weekdayCard, activity: activityCard }))
+    for (const [file, fn] of Object.entries({ header, about: aboutCard, stats: statsCard, stack: stackCard, altitude: altitudeCard, records: recordsCard, weekday: weekdayCard, activity: activityCard }))
       await writeFile(`${dir}/${file}-${name}.svg`, fn(t, d));
 }
 
-if (process.argv[1]?.endsWith('generate.mjs')) await write(await collect());
+if (process.argv[1]?.endsWith('generate.mjs')) await write({ ...(await collect()), stack: await collectStack() });

@@ -13,6 +13,10 @@
     <img src="assets/stats-light.svg" width="400" alt="よく書く言語とコミット数、プルリクエスト数">
   </picture>
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg">
+    <img src="assets/stack-light.svg" width="808" alt="公開リポジトリから自動検出した、主なフレームワークやツール">
+  </picture>
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/altitude-dark.svg">
     <img src="assets/altitude-light.svg" width="808" alt="1コントリビューションを1kmとして、月までの道のりを示す高度計">
   </picture>
